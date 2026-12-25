@@ -48,6 +48,11 @@ public class AccountStatusConsumer {
             LedgerEntry entry = ledgerRepo.findById(msg.getTxnId())
                     .orElseThrow(() -> new RuntimeException("Ledger txn not found: " + msg.getTxnId()));
 
+            if (entry.getTxnProcessed() != LedgerEntry.TransactionStatus.PENDING) {
+                log.info("Ledger txn {} already in terminal state {}, skipping", entry.getId(), entry.getTxnProcessed());
+                return;
+            }
+
             if ("SUCCESS".equalsIgnoreCase(msg.getStatus())) {
                 entry.setTxnProcessed(LedgerEntry.TransactionStatus.PROCESSED);
             } else {

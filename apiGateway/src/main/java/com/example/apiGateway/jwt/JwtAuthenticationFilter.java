@@ -43,8 +43,9 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
 
             // Forward user id to downstream services
             var mutated = exchange.getRequest().mutate()
-                    .header("X-User-Id", userId)
+                    .headers(headers -> headers.set("X-User-Id", userId))
                     .build();
+
             return chain.filter(exchange.mutate().request(mutated).build());
         }
 

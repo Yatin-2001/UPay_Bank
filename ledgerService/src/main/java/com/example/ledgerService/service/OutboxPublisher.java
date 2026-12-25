@@ -8,6 +8,9 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import org.springframework.transaction.annotation.Transactional;
+import java.util.concurrent.TimeUnit;
+
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -20,7 +23,8 @@ public class OutboxPublisher {
     private final KafkaTemplate<String, String> kafkaTemplate;
     private static final int MAX_RETRIES = 5;
 
-    @Scheduled(fixedDelay = 5000)
+    @Transactional
+    @Scheduled(fixedDelay = 2000)
     public void publishPendingEvents() {
         // pick PENDING and FAILED events (retry)
         List<OutboxEvent> pending = outboxRepository.findTop100ByStatusOrderByCreatedAtAsc(OutboxEvent.OutboxStatus.PENDING);
@@ -32,7 +36,7 @@ public class OutboxPublisher {
         for (OutboxEvent event : events) {
             try {
                 // For ledger -> account flow, we'll publish to "ledger.transaction.created" topic
-                kafkaTemplate.send("ledger.transaction.created", event.getAggregateId(), event.getPayload()).get();
+                kafkaTemplate.send("ledger.transaction.created", event.getAggregateId(), event.getPayload()).get(5, TimeUnit.SECONDS);
 
                 event.setStatus(OutboxEvent.OutboxStatus.PUBLISHED);
                 event.setLastAttempt(LocalDateTime.now());

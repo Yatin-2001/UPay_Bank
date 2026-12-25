@@ -7,7 +7,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 
 @Entity
-@Table(name = "ledger_entry")
+@Table(name = "ledger_entries")
 @Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
 public class LedgerEntry {
 
@@ -35,6 +35,7 @@ public class LedgerEntry {
 
     @Enumerated(EnumType.STRING)
     @Column(name = "txn_processed", nullable = false)
+    @Builder.Default
     private TransactionStatus txnProcessed = TransactionStatus.PENDING;
 
     @Column(name = "failed_reason")

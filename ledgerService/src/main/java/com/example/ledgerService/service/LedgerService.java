@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import java.math.BigDecimal;
 
 import java.util.UUID;
 
@@ -25,47 +26,72 @@ public class LedgerService {
      * Controller DTO (TransactionRequest) does not include any idempotency key; we generate it here.
      */
     @Transactional
-    public TransactionResponse createTransaction(String userId, TransactionRequest request) {
-        // generate an internal idempotency key for this transaction (used for ledger<->account flow)
-        String idemKey = UUID.randomUUID().toString();
+    public TransactionResponse createTransaction(String userId, String clientIdemKey, TransactionRequest request) {
+        // 1. Input validation
+        if (request.getAmount() == null || request.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Amount must be greater than zero");
+        }
+        if (request.getCurrency() == null || request.getCurrency().length() != 3) {
+            throw new IllegalArgumentException("Currency must be a valid 3-letter ISO code (e.g., INR, USD)");
+        }
+        if (request.getType() == null) {
+            throw new IllegalArgumentException("Transaction type is required (CREDIT, DEBIT, TRANSFER)");
+        }
 
-        // Register a creation marker to avoid re-processing creation if you later
-        // choose to use the same idemKey fingerprint approach across retries.
-        // We store with prefix to separate creation keys from response keys.
+        LedgerEntry.EntryType entryType;
+        try {
+            entryType = LedgerEntry.EntryType.valueOf(request.getType().toUpperCase());
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid transaction type. Allowed: CREDIT, DEBIT, TRANSFER");
+        }
+
+        if (entryType == LedgerEntry.EntryType.TRANSFER) {
+            if (request.getToUser() == null || request.getToUser().isBlank()) {
+                throw new IllegalArgumentException("toUser is required for TRANSFER");
+            }
+            if (userId.equals(request.getToUser())) {
+                throw new IllegalArgumentException("Cannot transfer to the same user");
+            }
+        }
+
+        // 2. Idempotency check (client header if provided, else generated UUID)
+        String idemKey = (clientIdemKey != null && !clientIdemKey.isBlank())
+                ? clientIdemKey.trim()
+                : UUID.randomUUID().toString();
+
         String createKey = "create:" + idemKey;
         if (idemRepo.existsById(createKey)) {
-            // should be rare (only if we generated and saved twice somehow)
             return TransactionResponse.builder()
                     .txnId(null)
                     .status("DUPLICATE")
-                    .message("Duplicate transaction ignored")
+                    .message("Duplicate transaction ignored for Idempotency-Key: " + idemKey)
                     .build();
         }
         idemRepo.save(IdempotencyKey.builder().idemKey(createKey).build());
 
-        // create ledger entry
+        // 3. Persist Ledger Entry (PENDING)
         String txnId = UUID.randomUUID().toString();
         LedgerEntry ledgerEntry = LedgerEntry.builder()
                 .id(txnId)
                 .fromAccount(userId)
                 .toAccount(request.getToUser())
                 .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .entryType(LedgerEntry.EntryType.valueOf(request.getType().toUpperCase()))
+                .currency(request.getCurrency().toUpperCase())
+                .entryType(entryType)
                 .txnProcessed(LedgerEntry.TransactionStatus.PENDING)
                 .build();
         ledgerRepo.save(ledgerEntry);
 
-        // Create outbox payload (include idemKey and txnId so Account knows what to use/send back)
+        // 4. Persist Outbox Event atomically in the same DB transaction
         try {
             var payloadMap = new java.util.HashMap<String, Object>();
             payloadMap.put("txnId", txnId);
-            payloadMap.put("fromAccount", userId);
-            payloadMap.put("toUser", request.getToUser());
-            payloadMap.put("amount", request.getAmount());
-            payloadMap.put("currency", request.getCurrency());
-            payloadMap.put("type", request.getType());
             payloadMap.put("idemKey", idemKey);
+            payloadMap.put("fromUserId", userId);
+            payloadMap.put("toUserId", request.getToUser());
+            payloadMap.put("amount", request.getAmount());
+            payloadMap.put("currency", request.getCurrency().toUpperCase());
+            payloadMap.put("type", entryType.name());
 
             String payloadJson = objectMapper.writeValueAsString(payloadMap);
 

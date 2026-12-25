@@ -1,5 +1,6 @@
 package com.example.accountService.service;
 
+import com.example.accountService.dto.LedgerTransactionEvent;
 import com.example.accountService.dto.TransactionResultEvent;
 import com.example.accountService.entity.Account;
 import com.example.accountService.entity.AccountIdempotency;
@@ -12,64 +13,142 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.UUID;
-import java.util.Optional;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class KafkaConsumerService {
+
     private final AccountRepository accountRepository;
     private final AccountIdempotencyRepository idempotencyRepository;
     private final OutboxRepository outboxRepository;
 
-    @KafkaListener(topics = "ledger-transactions", groupId = "account-service")
+    @KafkaListener(topics = "ledger.transaction.created", groupId = "account-service")
+    @Transactional
     public void consumeLedgerMessage(String message) {
-        log.info("Received ledger message: {}", message);
+        LedgerTransactionEvent payload = JsonUtil.fromJson(message, LedgerTransactionEvent.class);
+        String idemKey = payload.getIdemKey() != null ? payload.getIdemKey() : payload.getTxnId();
+
+        if (idempotencyRepository.existsById(idemKey)) {
+            log.warn("Duplicate txn {} (idemKey={}) ignored", payload.getTxnId(), idemKey);
+            return;
+        }
+
+        idempotencyRepository.save(AccountIdempotency.builder().idemKey(idemKey).build());
+
+        TransactionResultEvent result;
+        String aggregateId = payload.getFromUserId();
 
         try {
-            TransactionResultEvent payload = JsonUtil.fromJson(message, TransactionResultEvent.class);
-
-            // Idempotency check
-            Optional<AccountIdempotency> existing = idempotencyRepository.findById(payload.getTxnId());
-            if (existing.isPresent()) {
-                log.warn("Duplicate txn {} ignored", payload.getTxnId());
-                return;
+            if (payload.getAmount() == null || payload.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new BusinessValidationException("Amount must be positive");
             }
 
-            // Save idempotency key
-            idempotencyRepository.save(AccountIdempotency.builder()
-                    .idemKey(payload.getTxnId())
-                    .build());
+            switch (payload.getType().toUpperCase()) {
+                case "CREDIT" -> aggregateId = processCredit(payload);
+                case "DEBIT" -> aggregateId = processDebit(payload);
+                case "TRANSFER" -> aggregateId = processTransfer(payload);
+                default -> throw new BusinessValidationException("Unsupported transaction type: " + payload.getType());
+            }
 
-            // Fetch account and apply changes (simplified for demo)
-            Account acc = accountRepository.findByUserId("dummy") // TODO: adapt based on payload
-                    .orElseThrow(() -> new RuntimeException("Account not found"));
-
-            // Business logic (credit/debit/reserve)
-            // For now assume success
-            TransactionResultEvent event = TransactionResultEvent.builder()
+            result = TransactionResultEvent.builder()
                     .txnId(payload.getTxnId())
+                    .idemKey(idemKey)
                     .status("SUCCESS")
                     .build();
 
-            // Save to outbox
-            OutboxEvent outbox = OutboxEvent.builder()
-                    .id(UUID.randomUUID().toString())
-                    .aggregateType("Account")
-                    .aggregateId(acc.getId())
-                    .eventType("TransactionResult")
-                    .payload(JsonUtil.toJson(event))
-                    .status(OutboxEvent.Status.PENDING)
+        } catch (BusinessValidationException ex) {
+            log.warn("Business validation failed for txn {}: {}", payload.getTxnId(), ex.getMessage());
+            result = TransactionResultEvent.builder()
+                    .txnId(payload.getTxnId())
+                    .idemKey(idemKey)
+                    .status("FAILURE")
+                    .reason(ex.getMessage())
                     .build();
-
-            outboxRepository.save(outbox);
-            log.info("Outbox event saved for txn {}", payload.getTxnId());
-
-        } catch (Exception e) {
-            log.error("Failed to process ledger message", e);
-            // TODO: optionally DLQ topic
         }
+        // System/DB exceptions intentionally propagate to roll back the TX and trigger Kafka retries -> DLQ
+
+        OutboxEvent outbox = OutboxEvent.builder()
+                .id(UUID.randomUUID().toString())
+                .aggregateType("ACCOUNT")
+                .aggregateId(aggregateId)
+                .eventType("TRANSACTION_RESULT")
+                .payload(JsonUtil.toJson(result))
+                .status(OutboxEvent.Status.PENDING)
+                .retryCount(0)
+                .build();
+
+        outboxRepository.save(outbox);
+        log.info("Processed txn {} with status {}", payload.getTxnId(), result.getStatus());
+    }
+
+    private String processCredit(LedgerTransactionEvent payload) {
+        Account acc = accountRepository.findByUserIdForUpdate(payload.getFromUserId())
+                .orElseThrow(() -> new BusinessValidationException("Account not found"));
+        validateCurrency(acc, payload.getCurrency());
+        acc.setBalance(acc.getBalance().add(payload.getAmount()));
+        accountRepository.save(acc);
+        return acc.getId();
+    }
+
+    private String processDebit(LedgerTransactionEvent payload) {
+        Account acc = accountRepository.findByUserIdForUpdate(payload.getFromUserId())
+                .orElseThrow(() -> new BusinessValidationException("Account not found"));
+        validateCurrency(acc, payload.getCurrency());
+        validateSufficientFunds(acc, payload.getAmount());
+        acc.setBalance(acc.getBalance().subtract(payload.getAmount()));
+        accountRepository.save(acc);
+        return acc.getId();
+    }
+
+    private String processTransfer(LedgerTransactionEvent payload) {
+        String fromId = payload.getFromUserId();
+        String toId = payload.getToUserId();
+        if (toId == null || toId.isBlank() || fromId.equals(toId)) {
+            throw new BusinessValidationException("Invalid destination user for transfer");
+        }
+
+        // Deterministic lock ordering prevents A->B and B->A deadlocks
+        String firstLock = fromId.compareTo(toId) < 0 ? fromId : toId;
+        String secondLock = fromId.compareTo(toId) < 0 ? toId : fromId;
+
+        Account firstAcc = accountRepository.findByUserIdForUpdate(firstLock)
+                .orElseThrow(() -> new BusinessValidationException("Account not found: " + firstLock));
+        Account secondAcc = accountRepository.findByUserIdForUpdate(secondLock)
+                .orElseThrow(() -> new BusinessValidationException("Account not found: " + secondLock));
+
+        Account fromAcc = fromId.equals(firstLock) ? firstAcc : secondAcc;
+        Account toAcc = toId.equals(firstLock) ? firstAcc : secondAcc;
+
+        validateCurrency(fromAcc, payload.getCurrency());
+        validateCurrency(toAcc, payload.getCurrency());
+        validateSufficientFunds(fromAcc, payload.getAmount());
+
+        fromAcc.setBalance(fromAcc.getBalance().subtract(payload.getAmount()));
+        toAcc.setBalance(toAcc.getBalance().add(payload.getAmount()));
+        accountRepository.save(fromAcc);
+        accountRepository.save(toAcc);
+        return fromAcc.getId();
+    }
+
+    private void validateCurrency(Account acc, String currency) {
+        if (!acc.getCurrency().equalsIgnoreCase(currency)) {
+            throw new BusinessValidationException("Currency mismatch: account is " + acc.getCurrency());
+        }
+    }
+
+    private void validateSufficientFunds(Account acc, BigDecimal amount) {
+        BigDecimal available = acc.getBalance().subtract(acc.getReserved());
+        if (available.compareTo(amount) < 0) {
+            throw new BusinessValidationException("Insufficient funds");
+        }
+    }
+
+    public static class BusinessValidationException extends RuntimeException {
+        public BusinessValidationException(String message) { super(message); }
     }
 }

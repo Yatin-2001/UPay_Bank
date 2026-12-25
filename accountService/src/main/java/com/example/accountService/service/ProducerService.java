@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
@@ -16,7 +17,7 @@ public class ProducerService {
 
     public void publish(OutboxEvent event, String topic) {
         try {
-            kafkaTemplate.send(topic, event.getPayload());
+            kafkaTemplate.send(topic, event.getAggregateId(), event.getPayload()).get(5, TimeUnit.SECONDS);
             event.setStatus(OutboxEvent.Status.PUBLISHED);
         } catch (Exception ex) {
             log.error("Failed to publish event", ex);

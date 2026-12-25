@@ -24,10 +24,12 @@ public class OutboxEvent {
     @Column(columnDefinition = "json", nullable = false)
     private String payload;
 
+    @Builder.Default
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     private Status status = Status.PENDING;
 
+    @Builder.Default
     @Column(nullable = false)
     private int retryCount = 0;
 

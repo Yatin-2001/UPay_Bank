@@ -45,6 +45,7 @@ public class KafkaConfig {
         props.put(ProducerConfig.RETRIES_CONFIG, 3);
         // ensure ordering for retries
         props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 1);
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
         return new DefaultKafkaProducerFactory<>(props);
     }
 
@@ -64,7 +65,7 @@ public class KafkaConfig {
         // adjust to your desired semantics:
         // - true = auto commit offsets (simpler, listener doesn't need to ack)
         // - false = manual ack (more control). Keep true if your listeners don't call ack().
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, true);
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         return new DefaultKafkaConsumerFactory<>(props);
     }

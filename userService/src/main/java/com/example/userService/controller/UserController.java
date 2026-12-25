@@ -6,46 +6,46 @@ import com.example.userService.repository.UserRepository;
 import com.example.userService.service.UserService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/internal/users")
 @RequiredArgsConstructor
 public class UserController {
 
     private final UserService userService;
     private final UserRepository repo;
 
-    @PostMapping("/register")
-    public ResponseEntity<?> register(@RequestBody RegisterReq req) {
+    // --- Internal endpoints called by apiGateway AuthController ---
+    @PostMapping("/internal/users/register")
+    public ResponseEntity<Void> register(@RequestBody RegisterReq req) {
         userService.register(req.getUsername(), req.getPassword(), req.getEmail(), req.getFullName(), req.getPhone());
-        return ResponseEntity.ok().build();
+        return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
-    @PostMapping("/validate")
+    @PostMapping("/internal/users/validate")
     public ResponseEntity<Boolean> validate(@RequestBody AuthReq req) {
         boolean ok = userService.validateLogin(req.getUsername(), req.getPassword());
         return ResponseEntity.ok(ok);
     }
 
-    @GetMapping("/id-by-username/{username}")
+    @GetMapping("/internal/users/id-by-username/{username}")
     public ResponseEntity<String> idByUsername(@PathVariable String username) {
         UUID id = userService.getUserIdByUsername(username);
         return ResponseEntity.ok(id.toString());
     }
 
-    // Optional: a safe external endpoint to fetch current user details using X-User-Id (when called via Gateway)
-    @GetMapping("/me")
-    public ResponseEntity<UserDto> me(@RequestHeader(value = "X-User-Id") String userId) {
+    // --- External endpoint routed via apiGateway (/api/users/**) ---
+    @GetMapping("/api/users/me")
+    public ResponseEntity<UserDto> me(@RequestHeader("X-User-Id") String userId) {
         User u = repo.findById(UUID.fromString(userId))
                 .orElseThrow(() -> new IllegalArgumentException("User not found"));
         return ResponseEntity.ok(UserService.toDto(u));
     }
 
-    // ---- Request DTOs for this controller ----
     @Data
     public static class RegisterReq {
         private String username;

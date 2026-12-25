@@ -27,9 +27,11 @@ public class OutboxEvent {
 
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false)
+    @Builder.Default
     private OutboxStatus status = OutboxStatus.PENDING;
 
     @Column(name = "retry_count", nullable = false)
+    @Builder.Default
     private int retryCount = 0;
 
     @Column(name = "last_attempt")
@@ -37,10 +39,12 @@ public class OutboxEvent {
 
     @Column(name = "created_at", nullable = false,
             columnDefinition = "timestamp default current_timestamp")
+    @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();
 
     @Column(name = "updated_at", nullable = false,
             columnDefinition = "timestamp default current_timestamp on update current_timestamp")
+    @Builder.Default
     private LocalDateTime updatedAt = LocalDateTime.now();
 
     @PreUpdate
